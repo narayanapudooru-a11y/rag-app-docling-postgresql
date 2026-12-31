@@ -1,0 +1,153 @@
+# RAG Ingestion API
+
+A FastAPI service that accepts PDF, DOCX, and PPTX uploads, extracts and chunks
+their content with Docling, creates embeddings through an OpenAI-compatible
+embedding endpoint, and stores chunks in PostgreSQL with pgvector for semantic
+search.
+
+See [architecture.md](./architecture.md) for component responsibilities, data
+flow, and the current database schema contract.
+
+## Features
+
+- Upload document files with a configurable size limit (25 MB by default).
+- Identify uploaded bytes with a SHA-256 content-addressed source URI.
+- Convert documents and create contextual chunks with Docling's
+  `HybridChunker`.
+- Generate embeddings in batches and store chunk metadata and vectors.
+- Skip ingestion when the same source URI is already indexed with the same
+  file hash.
+- Retrieve indexed chunks by cosine distance, with optional similarity
+  thresholds and document, file-type, or page filters.
+
+## Requirements
+
+- Python 3.14 or newer.
+- [`uv`](https://docs.astral.sh/uv/) for dependency management.
+- PostgreSQL with the pgvector extension.
+- An OpenAI-compatible embedding service. The current client is configured for
+  Ollama at `http://localhost:11434/v1` and uses the model
+  `qwen3-embedding:4b` by default.
+
+## Configuration
+
+Create a `.env` file in the project root:
+
+```dotenv
+DATABASE_URL=postgresql://user:password@localhost:5432/rag
+OPENAI_API_KEY=local
+```
+
+`DATABASE_URL` is used by psycopg to connect to PostgreSQL. `OPENAI_API_KEY` is
+currently required by application settings, but the embedding client is
+configured with a local Ollama URL and a local placeholder key. The embedding
+URL is currently hard-coded in `app/embeddings.py`.
+
+The following settings can also be supplied as environment variables:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `EMBEDDING_MODEL` | `qwen3-embedding:4b` | Embedding model name sent to the embedding service |
+| `EMBEDDING_DIMENSIONS` | `1536` | Expected embedding size; must match the database vector column |
+| `MAX_UPLOAD_MB` | `25` | Maximum accepted upload size |
+
+## Database setup
+
+The database must have the pgvector extension and tables compatible with the
+queries in `app/ingestion.py` and `app/main.py`.
+
+**The current table names do not match:** the application queries
+`document_source` and `document_source_chunks`, while [`schema.sql`](./schema.sql)
+creates `documents` and `document_chunks`. Running `schema.sql` alone therefore
+does not create the tables the application currently queries. Reconcile the
+names (or provide compatible database views/tables) before running ingestion,
+document lookup, or search.
+
+The schema's vector column is `VECTOR(1536)`. If
+`EMBEDDING_DIMENSIONS` changes, update the database column to the same dimension.
+
+## Install and run
+
+From the project root:
+
+```powershell
+uv sync
+uv run uvicorn app.main:app --reload
+```
+
+The API is served at `http://127.0.0.1:8000`. Interactive API documentation is
+available at `http://127.0.0.1:8000/docs`.
+
+## API
+
+### `GET /health`
+
+Checks that the API can connect to PostgreSQL.
+
+### `POST /documents/ingest`
+
+Upload one PDF, DOCX, or PPTX file as multipart form data:
+
+```powershell
+curl.exe -F "file=@.\handbook.pdf" http://127.0.0.1:8000/documents/ingest
+```
+
+The route rejects unsupported extensions with `415`, empty files with `400`,
+and files exceeding the configured size limit with `413`. A document without
+usable extracted text returns `422`. Successful ingestion reports the document
+ID, indexing status, chunk count, and file hash; an unchanged indexed upload is
+reported as skipped.
+
+### `GET /documents/{document_id}`
+
+Returns document metadata and indexing status for the given UUID.
+
+### `GET /search`
+
+Legacy search endpoint. Embeds the supplied query and returns the nearest
+indexed chunks:
+
+```text
+GET /search?query=What%20is%20RBAC%3F&limit=5
+```
+
+`limit` defaults to 5 and is bounded to 1 through 20. Each result includes the
+document title, chunk text, page and section information, and similarity score.
+
+### `POST /api/v1/retrieve`
+
+Embeds a query and returns matching indexed chunks. For example:
+
+```json
+{
+  "query": "What is RBAC?",
+  "top_k": 5,
+  "min_similarity": 0.5,
+  "filters": {
+    "file_type": "pdf",
+    "page_number": 2
+  }
+}
+```
+
+`query` is required, whitespace-trimmed, and must contain 1–4000 characters.
+`top_k` defaults to 5 and must be between 1 and 50; `min_similarity` is
+optional and must be between -1 and 1. The optional `filters` object accepts
+`document_id` (UUID), `file_type`, and `page_number` (positive integer). The
+response includes the query, result count, and chunks with document metadata,
+content, and cosine similarity scores.
+
+## Project layout
+
+```text
+app/
+  api/            Versioned retrieval API routes
+  config.py       Environment-backed settings
+  database.py     PostgreSQL connections and pgvector registration
+  embeddings.py   OpenAI-compatible embedding client
+  ingestion.py    Conversion, chunking, embedding, and persistence
+  main.py         Ingestion, lookup, and legacy search routes
+  retrieval/      Retrieval schemas, service, retriever, and vector store
+schema.sql        PostgreSQL and pgvector schema
+architecture.md   System architecture and data flow
+```
