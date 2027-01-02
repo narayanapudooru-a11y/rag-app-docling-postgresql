@@ -64,10 +64,26 @@ HNSW cosine index.
 The schema's vector column is `VECTOR(1536)`. If
 `EMBEDDING_DIMENSIONS` changes, update the database column to the same dimension.
 
-The hybrid keyword route currently requires a `search_vector` tsvector column
-on `document_source_chunks`. That column and a corresponding GIN index are not
-yet created by [`schema.sql`](./schema.sql), so provision them or update the
-schema before using `POST /api/v1/hybrid-retrieve`.
+Enable PostgreSQL full-text search once on the existing database before using
+`POST /api/v1/hybrid-retrieve`:
+
+```sql
+ALTER TABLE document_source_chunks
+ADD COLUMN IF NOT EXISTS search_vector TSVECTOR
+GENERATED ALWAYS AS (
+    to_tsvector('english', content)
+) STORED;
+
+CREATE INDEX IF NOT EXISTS idx_chunks_search_vector
+ON document_source_chunks
+USING GIN (search_vector);
+
+ANALYZE document_source_chunks;
+```
+
+The generated column is maintained by PostgreSQL whenever `content` changes,
+so existing chunks and future ingestion results are immediately available to
+keyword search. The GIN index accelerates full-text matching.
 
 ## Install and run
 
