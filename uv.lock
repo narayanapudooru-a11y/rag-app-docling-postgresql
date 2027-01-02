@@ -1953,7 +1953,7 @@ wheels = [
 ]
 
 [[package]]
-name = "rag-ingestion-docling"
+name = "rag-app-docling-postgresql"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

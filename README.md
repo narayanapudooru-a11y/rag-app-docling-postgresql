@@ -3,7 +3,8 @@
 A FastAPI service that accepts PDF, DOCX, and PPTX uploads, extracts and chunks
 their content with Docling, creates embeddings through an OpenAI-compatible
 embedding endpoint, and stores chunks in PostgreSQL with pgvector for semantic
-search.
+search. It also supports PostgreSQL full-text keyword search and combines
+semantic and keyword results with weighted reciprocal rank fusion.
 
 See [architecture.md](./architecture.md) for component responsibilities, data
 flow, and the current database schema contract.
@@ -19,6 +20,8 @@ flow, and the current database schema contract.
   file hash.
 - Retrieve indexed chunks by cosine distance, with optional similarity
   thresholds and document, file-type, or page filters.
+- Combine semantic vector search and PostgreSQL full-text keyword search into
+  a ranked hybrid result set.
 
 ## Requirements
 
@@ -53,18 +56,18 @@ The following settings can also be supplied as environment variables:
 
 ## Database setup
 
-The database must have the pgvector extension and tables compatible with the
-queries in `app/ingestion.py` and `app/main.py`.
-
-**The current table names do not match:** the application queries
-`document_source` and `document_source_chunks`, while [`schema.sql`](./schema.sql)
-creates `documents` and `document_chunks`. Running `schema.sql` alone therefore
-does not create the tables the application currently queries. Reconcile the
-names (or provide compatible database views/tables) before running ingestion,
-document lookup, or search.
+The database must have the pgvector extension and the
+`document_source` and `document_source_chunks` tables used by the application.
+[`schema.sql`](./schema.sql) provisions those table names and a 1536-dimensional
+HNSW cosine index.
 
 The schema's vector column is `VECTOR(1536)`. If
 `EMBEDDING_DIMENSIONS` changes, update the database column to the same dimension.
+
+The hybrid keyword route currently requires a `search_vector` tsvector column
+on `document_source_chunks`. That column and a corresponding GIN index are not
+yet created by [`schema.sql`](./schema.sql), so provision them or update the
+schema before using `POST /api/v1/hybrid-retrieve`.
 
 ## Install and run
 
@@ -136,6 +139,32 @@ optional and must be between -1 and 1. The optional `filters` object accepts
 `document_id` (UUID), `file_type`, and `page_number` (positive integer). The
 response includes the query, result count, and chunks with document metadata,
 content, and cosine similarity scores.
+
+### `POST /api/v1/hybrid-retrieve`
+
+Runs semantic and keyword retrieval for the same query, then merges both ranked
+lists using weighted reciprocal rank fusion:
+
+```json
+{
+  "query": "What is RAG?",
+  "top_k": 5,
+  "candidate_k": 20,
+  "semantic_weight": 0.6,
+  "keyword_weight": 0.4,
+  "rrf_k": 60,
+  "filters": {
+    "file_type": "pdf",
+    "page_number": 2
+  }
+}
+```
+
+`query` accepts 1–4000 characters. `top_k` is 1–50, `candidate_k` is 1–200,
+and `candidate_k` must be greater than or equal to `top_k`. Semantic and
+keyword weights are 0–1 and at least one must be positive. `rrf_k` is 1–1000.
+The response reports the fused RRF score and the chunk's rank in either retrieval
+list, where applicable.
 
 ## Project layout
 

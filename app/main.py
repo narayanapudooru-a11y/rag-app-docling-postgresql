@@ -11,6 +11,7 @@ from app.database import get_connection
 from app.embeddings import embed_texts
 from app.ingestion import ingest_document
 from app.api.retrieval_routes import router as retrieval_router
+from app.api.hybrid_routes import router as hybrid_router
 
 
 app = FastAPI(
@@ -22,6 +23,11 @@ app.include_router(
     retrieval_router,
     prefix="/api/v1",
     tags=["Retrieval"]
+)
+app.include_router(
+    hybrid_router,
+    prefix="/api/v1",
+    tags=["Hybrid Retrieval"],
 )
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".pptx"}

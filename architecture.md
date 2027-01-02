@@ -7,23 +7,31 @@ document in the request, converts it to contextual chunks, obtains embeddings,
 and stores the document and chunks in PostgreSQL. Search embeds a query and
 orders indexed chunks by pgvector cosine distance. Retrieval is exposed through
 the versioned `POST /api/v1/retrieve` endpoint; the application also retains the
-legacy `GET /search` endpoint.
+legacy `GET /search` endpoint. `POST /api/v1/hybrid-retrieve` adds PostgreSQL
+full-text keyword retrieval and merges semantic and keyword ranks with weighted
+reciprocal rank fusion.
 
 ```mermaid
 flowchart LR
     Client -->|HTTP upload| API[FastAPI app.main]
     Client -->|POST /api/v1/retrieve| Routes[app.api.retrieval_routes]
+    Client -->|POST /api/v1/hybrid-retrieve| HybridRoutes[app.api.hybrid_routes]
     API -->|Upload bytes| Temp[Temporary file]
     Temp --> Ingestion[app.ingestion]
     Ingestion --> Docling[Docling converter + HybridChunker]
     Ingestion --> Embeddings[app.embeddings]
     Routes --> Retrieval[Retrieval service + semantic retriever]
+    HybridRoutes --> Hybrid[Hybrid retriever]
+    Hybrid --> Semantic[Semantic retriever]
+    Hybrid --> Keyword[PostgreSQL keyword store]
     Retrieval --> Embeddings
+    Semantic --> Embeddings
     Embeddings -->|OpenAI-compatible API| Model[Ollama at localhost:11434]
     Ingestion -->|psycopg + pgvector| DB[(PostgreSQL + pgvector)]
     API -->|lookup / legacy vector search| DB
     Retrieval --> VectorStore[app.retrieval.vector_store]
     VectorStore -->|cosine vector search| DB
+    Keyword -->|English full-text query| DB
 ```
 
 ## Components
@@ -58,6 +66,21 @@ file is removed when request handling leaves its context manager.
   descending similarity.
 - The request schema requires a whitespace-trimmed query of 1–4000 characters.
   The response contains the query, result count, and matching chunks.
+
+### Hybrid retrieval (`app/api/hybrid_routes.py`,
+`app/retrieval/hybrid_retriever.py`)
+
+- `POST /api/v1/hybrid-retrieve` runs a semantic candidate search and a
+  PostgreSQL keyword search using the same filters.
+- `KeywordStore` uses `websearch_to_tsquery('english', ...)` and
+  `ts_rank_cd` against a `document_source_chunks.search_vector` tsvector.
+- `HybridRetriever` accepts configurable result limits, candidate limits,
+  semantic and keyword weights, and the RRF constant.
+- `reciprocal_rank_fusion` combines duplicate chunk IDs across both ranked
+  lists and retains the semantic rank and keyword rank for each fused result.
+- Candidate counts and top-K validation prevent a fusion result from requesting
+  fewer candidates than the final result count. At least one of the two weights
+  must be positive.
 
 ### Ingestion (`app/ingestion.py`)
 
@@ -94,22 +117,20 @@ array.
 
 The checked-in [`schema.sql`](./schema.sql) defines:
 
-- `documents`: source identity, file hash/type, status, metadata, chunk count,
+- `document_source`: source identity, file hash/type, status, metadata, chunk count,
   and timestamps.
-- `document_chunks`: chunk text and metadata, document foreign key, and
+- `document_source_chunks`: chunk text and metadata, document foreign key, and
   `VECTOR(1536)` embedding.
 - An HNSW cosine index over chunk embeddings and supporting indexes for
   document IDs and file hashes.
 
-### Current schema mismatch
+### Hybrid search schema requirement
 
-The application SQL currently uses `document_source` and
-`document_source_chunks` in `app/ingestion.py` and `app/main.py`. The checked-in
-schema instead defines `documents` and `document_chunks`. No compatibility
-views or migration are defined in this repository. Consequently, applying
-`schema.sql` alone does not provision the names used by the app; reconcile the
-application and database table names before relying on ingestion, lookup, or
-search.
+The keyword store queries `document_source_chunks.search_vector` with
+`websearch_to_tsquery` and `ts_rank_cd`. The checked-in schema currently does
+not define that column or its GIN index. Add a maintained tsvector column and
+index before enabling the hybrid endpoint, for example through a generated
+column or trigger.
 
 The database vector dimension must also match `EMBEDDING_DIMENSIONS`, which
 defaults to 1536 and matches the checked-in schema.
